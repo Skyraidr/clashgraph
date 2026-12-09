@@ -324,4 +324,3 @@ func Renew(id string) bool {
 		t.Fatalf("expected 2-hop TRANSITIVE_CLASH `ProcessOrder -> LowLevelCharge`, got %+v", rep.Collisions)
 	}
 }
-

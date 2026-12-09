@@ -142,4 +142,3 @@ func TestMultilineAndDestructuredParams(t *testing.T) {
 		t.Fatalf("expected Worker.run_job(1..2 args), got %+v", pfn)
 	}
 }
-
