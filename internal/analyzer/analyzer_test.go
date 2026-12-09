@@ -201,3 +201,127 @@ def total(sub: int) -> float:
 		t.Fatalf("expected TEXT_CONFLICT between feat/tax-v2 and feat/tax-alt, got %+v", rep.Collisions)
 	}
 }
+
+func TestScopedResolutionEliminatesFalsePositives(t *testing.T) {
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-b", "main")
+	runGit(t, dir, "config", "user.name", "Test")
+	runGit(t, dir, "config", "user.email", "test@example.com")
+
+	writeFile(t, dir, "users/user.go", `package users
+
+type User struct {
+	ID   string
+	Name string
+}
+
+func (u *User) Save() error { return nil }
+`)
+	writeFile(t, dir, "cache/cache.go", `package cache
+
+type Cache struct {
+	ID string
+}
+
+func (c *Cache) Save(k string, v string) error { return nil }
+`)
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+
+	// Branch A modifies User.Save(ctx) and removes User.ID in package `users`.
+	runGit(t, dir, "checkout", "-b", "feat/user-refactor", "main")
+	writeFile(t, dir, "users/user.go", `package users
+
+type User struct {
+	Name string
+}
+
+func (u *User) Save(ctx string) error { return nil }
+`)
+	runGit(t, dir, "commit", "-am", "refactor user")
+
+	// Branch B calls Cache.Save(k, v) and reads c.ID in package `cache` — completely unrelated type & package!
+	runGit(t, dir, "checkout", "-b", "feat/cache-consumer", "main")
+	writeFile(t, dir, "cache/worker.go", `package cache
+
+func Warm(c *Cache) error {
+	_ = c.ID
+	return c.Save("k", "v")
+}
+`)
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "warm cache")
+	runGit(t, dir, "checkout", "main")
+
+	repo, err := gitrepo.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := AnalyzeRepo(repo, "main", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Collisions) != 0 {
+		t.Fatalf("expected 0 false-positive collisions between User.Save/User.ID and Cache.Save/Cache.ID, got %+v", rep.Collisions)
+	}
+}
+
+func TestTwoHopTransitiveClashDetection(t *testing.T) {
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-b", "main")
+	runGit(t, dir, "config", "user.name", "Test")
+	runGit(t, dir, "config", "user.email", "test@example.com")
+
+	writeFile(t, dir, "pay/low.go", `package pay
+
+func LowLevelCharge(id string, cents int) bool { return cents > 0 }
+`)
+	writeFile(t, dir, "pay/order.go", `package pay
+
+func ProcessOrder(id string, cents int) bool {
+	return LowLevelCharge(id, cents)
+}
+`)
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "base")
+
+	// Branch A changes LowLevelCharge to 3 args without updating pay/order.go
+	runGit(t, dir, "checkout", "-b", "feat/low-v2", "main")
+	writeFile(t, dir, "pay/low.go", `package pay
+
+func LowLevelCharge(id string, cents int, currency string) bool { return cents > 0 && currency != "" }
+`)
+	runGit(t, dir, "commit", "-am", "add currency arg to LowLevelCharge")
+
+	// Branch B adds a brand-new caller of ProcessOrder (2-hop consumer of LowLevelCharge!)
+	runGit(t, dir, "checkout", "-b", "feat/subscription", "main")
+	writeFile(t, dir, "pay/sub.go", `package pay
+
+func Renew(id string) bool {
+	return ProcessOrder(id, 999)
+}
+`)
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "add renewal calling ProcessOrder")
+	runGit(t, dir, "checkout", "main")
+
+	repo, err := gitrepo.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := AnalyzeRepo(repo, "main", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	foundTransitive := false
+	for _, c := range rep.Collisions {
+		if c.Kind == model.KindTransitiveClash && c.Symbol == "ProcessOrder -> LowLevelCharge" {
+			foundTransitive = true
+		}
+	}
+	if !foundTransitive {
+		t.Fatalf("expected 2-hop TRANSITIVE_CLASH `ProcessOrder -> LowLevelCharge`, got %+v", rep.Collisions)
+	}
+}
+

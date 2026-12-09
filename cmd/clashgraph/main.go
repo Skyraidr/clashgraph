@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/Skyraidr/clashgraph/internal/analyzer"
+	"github.com/Skyraidr/clashgraph/internal/githubpr"
 	"github.com/Skyraidr/clashgraph/internal/gitrepo"
 	"github.com/Skyraidr/clashgraph/internal/model"
 	"github.com/Skyraidr/clashgraph/internal/report"
@@ -51,13 +52,13 @@ USAGE:
   clashgraph <COMMAND> [OPTIONS]
 
 COMMANDS:
-  scan   Scan open Git branches against a base branch for cross-PR semantic collisions
-  demo   Spin up a temporary multi-branch Git repo with 4 realistic PRs (0 Git text conflicts!)
+  scan   Scan local Git branches OR live GitHub open PRs (--github owner/repo) for collisions
+  demo   Spin up a temporary multi-branch Git repo with 5 realistic PRs (0 Git text conflicts!)
          and demonstrate ClashGraph catching every hidden semantic collision
 
 EXAMPLES:
   clashgraph scan --repo . --base main
-  clashgraph scan --repo . --base main --format markdown --fail-on critical
+  clashgraph scan --github owner/repo --format markdown --fail-on critical
   clashgraph scan --repo . --base main --format html --out clashgraph.html
   clashgraph demo --html clashgraph_demo.html
 `)
@@ -66,8 +67,11 @@ EXAMPLES:
 func cmdScan(args []string) (int, error) {
 	fs := flag.NewFlagSet("scan", flag.ExitOnError)
 	repoPath := fs.String("repo", ".", "path to local Git repository")
+	ghRepo := fs.String("github", "", "scan live open GitHub PRs directly via API (format: owner/repo)")
+	ghToken := fs.String("token", "", "GitHub token for --github mode (defaults to GITHUB_TOKEN env var)")
+	maxPRs := fs.Int("max-prs", 25, "maximum number of open PRs to inspect in --github mode")
 	base := fs.String("base", "", "base branch (auto-detects main/master if omitted)")
-	branchesCSV := fs.String("branches", "", "comma-separated branch names to scan (defaults to all non-base local branches)")
+	branchesCSV := fs.String("branches", "", "comma-separated branch names to scan (local repo mode)")
 	format := fs.String("format", "text", "output format: text | markdown | json | html")
 	outPath := fs.String("out", "", "write report to file instead of stdout")
 	failOn := fs.String("fail-on", "none", "CI gate exit code 2 threshold: none | critical | high | any")
@@ -75,23 +79,37 @@ func cmdScan(args []string) (int, error) {
 		return 1, err
 	}
 
-	repo, err := gitrepo.Open(*repoPath)
-	if err != nil {
-		return 1, err
-	}
+	var rep *model.AnalysisReport
+	var err error
+	if strings.TrimSpace(*ghRepo) != "" {
+		token := *ghToken
+		if token == "" {
+			token = os.Getenv("GITHUB_TOKEN")
+		}
+		client := githubpr.NewClient(token)
+		rep, err = client.AnalyzeOpenPRs(*ghRepo, *base, *maxPRs)
+		if err != nil {
+			return 1, err
+		}
+	} else {
+		repo, err := gitrepo.Open(*repoPath)
+		if err != nil {
+			return 1, err
+		}
 
-	var branches []string
-	if strings.TrimSpace(*branchesCSV) != "" {
-		for _, b := range strings.Split(*branchesCSV, ",") {
-			if t := strings.TrimSpace(b); t != "" {
-				branches = append(branches, t)
+		var branches []string
+		if strings.TrimSpace(*branchesCSV) != "" {
+			for _, b := range strings.Split(*branchesCSV, ",") {
+				if t := strings.TrimSpace(b); t != "" {
+					branches = append(branches, t)
+				}
 			}
 		}
-	}
 
-	rep, err := analyzer.AnalyzeRepo(repo, *base, branches)
-	if err != nil {
-		return 1, err
+		rep, err = analyzer.AnalyzeRepo(repo, *base, branches)
+		if err != nil {
+			return 1, err
+		}
 	}
 
 	if err := emitReport(rep, *format, *outPath); err != nil {

@@ -112,15 +112,48 @@ func (r *Repo) ShowFile(ref, filePath string) (string, bool, error) {
 	return stdout.String(), true, nil
 }
 
+// ListFiles returns all tracked file paths in `ref` without checking out `ref`.
+func (r *Repo) ListFiles(ref string) ([]string, error) {
+	out, err := r.run("ls-tree", "-r", "--name-only", ref)
+	if err != nil {
+		return nil, fmt.Errorf("ls-tree %s: %w", ref, err)
+	}
+	var files []string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if f := strings.TrimSpace(line); f != "" {
+			files = append(files, f)
+		}
+	}
+	return files, nil
+}
+
 // HasCleanMerge runs `git merge-tree --write-tree branchA branchB` in memory (zero working-tree changes)
 // to test whether Git itself reports zero text merge conflicts between `branchA` and `branchB`.
+// Falls back to legacy 3-way `git merge-tree <base> <a> <b>` on Git < 2.38.
 func (r *Repo) HasCleanMerge(branchA, branchB string) bool {
 	cmd := exec.Command("git", "-C", r.Path, "merge-tree", "--write-tree", branchA, branchB)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	err := cmd.Run()
-	return err == nil
+	if err == nil {
+		return true
+	}
+	errMsg := strings.ToLower(stderr.String())
+	if strings.Contains(errMsg, "unrecognized") || strings.Contains(errMsg, "unknown option") || strings.Contains(errMsg, "usage:") {
+		base, mbErr := r.MergeBase(branchA, branchB)
+		if mbErr != nil {
+			return false
+		}
+		legacy := exec.Command("git", "-C", r.Path, "merge-tree", base, branchA, branchB)
+		var out bytes.Buffer
+		legacy.Stdout = &out
+		if legacy.Run() != nil {
+			return false
+		}
+		return !strings.Contains(out.String(), "<<<<<<<")
+	}
+	return false
 }
 
 func (r *Repo) run(args ...string) (string, error) {

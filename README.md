@@ -20,11 +20,12 @@ Supports **Go** (100% AST-accurate via `go/parser`), **TypeScript / JavaScript**
 | **`SIGNATURE_CLASH`** | `CRITICAL` | PR A adds a required parameter to `chargeCustomer` while PR B adds a 2-arg call in a new file |
 | **`REMOVED_SYMBOL`** | `CRITICAL` | PR A deletes `DeprecatedHelper` while PR B adds a call or import to it |
 | **`CONTRACT_DRIFT`** | `CRITICAL` | PR A drops `UserAccount.legacyTier` while PR B newly reads `account.legacyTier` |
+| **`TRANSITIVE_CLASH`** | `HIGH`/`MEDIUM` | 2-hop call-graph clash: PR A breaks `lowLevelCharge`, unchanged `processOrder` calls it, and PR B adds a new caller of `processOrder` |
 | **`ENV_VAR_REMOVED`** | `HIGH` | PR A retires `LEGACY_BILLING_TOKEN` while PR B adds `process.env.LEGACY_BILLING_TOKEN` |
 | **`BEHAVIORAL_HOTZONE`** | `MEDIUM` | PR A rewrites `calculateTax` logic while PR B adds new callers depending on it |
-| **`TEXT_CONFLICT`** | `HIGH` | In-memory `git merge-tree --write-tree` detects overlapping text hunks |
+| **`TEXT_CONFLICT`** | `HIGH` | In-memory `git merge-tree --write-tree` (with legacy fallback) detects overlapping text hunks |
 
-Every semantic finding is cross-checked with `git merge-tree` and tagged **`GIT SAYS CLEAN MERGE!`** whenever Git's text merger would have silently allowed both PRs to merge.
+Symbol matching is **package-, import-, and receiver-type-scoped**, so modifying `User.Save` or removing `User.ID` will **not** false-positive against `Cache.Save` or `Cache.ID`. Every semantic finding is cross-checked with `git merge-tree` and tagged **`GIT SAYS CLEAN MERGE!`** whenever Git's text merger would have silently allowed both PRs to merge.
 
 ---
 
@@ -42,8 +43,8 @@ go run ./cmd/clashgraph demo --html clashgraph_demo.html
 # Scan all open branches in ANY local Git repository against `main`
 go run ./cmd/clashgraph scan --repo /path/to/repo --base main
 
-# Output a GitHub PR Markdown review table and gate CI on CRITICAL clashes
-go run ./cmd/clashgraph scan --repo . --base main --format markdown --fail-on critical
+# Scan live open Pull Requests directly via the GitHub API (no local clone needed!)
+go run ./cmd/clashgraph scan --github owner/repo --format markdown --fail-on critical
 
 # Export an interactive HTML5 Cross-PR Collision Graph
 go run ./cmd/clashgraph scan --repo . --base main --format html --out clashgraph.html

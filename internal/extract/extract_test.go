@@ -106,3 +106,40 @@ def process_order(user_id: str, amount: int, currency: str = "USD") -> bool:
 		t.Fatalf("unexpected Python env vars: %+v", facts.EnvVars)
 	}
 }
+
+func TestMultilineAndDestructuredParams(t *testing.T) {
+	tsSrc := `export function renderWidget(
+  { title, width = 100 }: WidgetOpts,
+  onClick: (ev: Event) => void,
+  theme: string = "dark",
+): string {
+  return title;
+}
+`
+	tsFacts := ExtractFile("widget.ts", tsSrc)
+	if len(tsFacts.Functions) != 1 {
+		t.Fatalf("expected 1 multiline TS function, got %+v", tsFacts.Functions)
+	}
+	fn := tsFacts.Functions[0]
+	if fn.Name != "renderWidget" || fn.MinArgs != 2 || fn.MaxArgs != 3 {
+		t.Fatalf("expected renderWidget(2..3 args) with destructured first arg, got %+v", fn)
+	}
+
+	pySrc := `class Worker:
+    def run_job(
+        self,
+        job_id: str,
+        retries: int = 3,
+    ) -> bool:
+        return True
+`
+	pyFacts := ExtractFile("worker.py", pySrc)
+	if len(pyFacts.Functions) != 1 {
+		t.Fatalf("expected 1 multiline Python method, got %+v", pyFacts.Functions)
+	}
+	pfn := pyFacts.Functions[0]
+	if pfn.Receiver != "Worker" || pfn.MinArgs != 1 || pfn.MaxArgs != 2 {
+		t.Fatalf("expected Worker.run_job(1..2 args), got %+v", pfn)
+	}
+}
+

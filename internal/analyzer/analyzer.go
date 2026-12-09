@@ -1,11 +1,14 @@
 // Package analyzer computes per-branch semantic deltas and detects N×N cross-branch
-// semantic collisions (signature clashes, removed symbols, contract drift, env var removals,
-// behavioral hot-zones, and Git text conflicts) across open feature branches.
+// semantic collisions (package/receiver-scoped signature clashes, removed symbols,
+// contract drift, env var removals, behavioral hot-zones, 2-hop transitive call-graph
+// clashes, and Git text conflicts) across open feature branches or live GitHub PRs.
 package analyzer
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/Skyraidr/clashgraph/internal/extract"
 	"github.com/Skyraidr/clashgraph/internal/gitrepo"
@@ -36,6 +39,9 @@ func AnalyzeRepo(repo *gitrepo.Repo, baseBranch string, branches []string) (*mod
 		deltas = append(deltas, d)
 	}
 
+	// Build base-branch function call graph for 2-hop transitive collision detection.
+	baseFuncs := indexBaseFunctions(repo, baseBranch, 500)
+
 	// Pre-compute Git clean-merge status for each unordered branch pair (in memory via git merge-tree).
 	cleanMergeCache := make(map[string]bool)
 	isCleanMerge := func(a, b string) bool {
@@ -51,11 +57,31 @@ func AnalyzeRepo(repo *gitrepo.Repo, baseBranch string, branches []string) (*mod
 		return clean
 	}
 
-	collisions := detectAllCollisions(deltas, isCleanMerge)
+	return AnalyzeDeltas(repo.Path, baseBranch, deltas, baseFuncs, isCleanMerge), nil
+}
+
+// AnalyzeDeltas runs the complete N×N scoped semantic collision detector and wave planner
+// on pre-extracted branch deltas (shared by both local Git inspection and live GitHub PR mode).
+func AnalyzeDeltas(
+	repoLabel string,
+	baseBranch string,
+	deltas []model.BranchDelta,
+	baseFuncs []model.FuncSig,
+	isCleanMerge func(a, b string) bool,
+) *model.AnalysisReport {
+	if isCleanMerge == nil {
+		isCleanMerge = func(a, b string) bool { return true }
+	}
+	branches := make([]string, len(deltas))
+	for i, d := range deltas {
+		branches[i] = d.Branch
+	}
+
+	collisions := detectAllCollisions(deltas, baseFuncs, isCleanMerge)
 	mergePlan := PlanMergeOrder(branches, collisions)
 
 	report := &model.AnalysisReport{
-		RepoPath:   repo.Path,
+		RepoPath:   repoLabel,
 		BaseBranch: baseBranch,
 		Branches:   deltas,
 		Collisions: collisions,
@@ -74,7 +100,32 @@ func AnalyzeRepo(repo *gitrepo.Repo, baseBranch string, branches []string) (*mod
 			report.CleanGitHidden++
 		}
 	}
-	return report, nil
+	return report
+}
+
+func indexBaseFunctions(repo *gitrepo.Repo, baseBranch string, maxFiles int) []model.FuncSig {
+	files, err := repo.ListFiles(baseBranch)
+	if err != nil {
+		return nil
+	}
+	var funcs []model.FuncSig
+	scanned := 0
+	for _, f := range files {
+		if extract.SupportedLanguage(f) == "" {
+			continue
+		}
+		if scanned >= maxFiles {
+			break
+		}
+		scanned++
+		raw, ok, err := repo.ShowFile(baseBranch, f)
+		if err != nil || !ok {
+			continue
+		}
+		facts := extract.ExtractFile(f, raw)
+		funcs = append(funcs, facts.Functions...)
+	}
+	return funcs
 }
 
 func computeBranchDelta(repo *gitrepo.Repo, baseBranch, branch string) (model.BranchDelta, error) {
@@ -110,34 +161,53 @@ func computeBranchDelta(repo *gitrepo.Repo, baseBranch, branch string) (model.Br
 			}
 		}
 
-		diffFileFacts(beforeFacts, afterFacts, &delta)
+		DiffFileFacts(beforeFacts, afterFacts, &delta)
 	}
 	return delta, nil
 }
 
-func diffFileFacts(before, after model.FileFacts, out *model.BranchDelta) {
+func funcKey(f model.FuncSig) string {
+	if f.Receiver != "" {
+		return f.Receiver + "." + f.Name
+	}
+	return f.Name
+}
+
+func displayFuncSymbol(f model.FuncSig) string {
+	if f.Receiver != "" {
+		return f.Receiver + "." + f.Name
+	}
+	return f.Name
+}
+
+// DiffFileFacts computes semantic deltas between `before` and `after` snapshots of a single file
+// and appends them into `out`.
+func DiffFileFacts(before, after model.FileFacts, out *model.BranchDelta) {
 	// 1. Functions: removed, signature/arity changed, or implementation body modified.
 	beforeFuncs := make(map[string]model.FuncSig, len(before.Functions))
 	for _, f := range before.Functions {
-		beforeFuncs[f.Name] = f
+		beforeFuncs[funcKey(f)] = f
 	}
 	afterFuncs := make(map[string]model.FuncSig, len(after.Functions))
 	for _, f := range after.Functions {
-		afterFuncs[f.Name] = f
+		afterFuncs[funcKey(f)] = f
 	}
 
-	for name, bf := range beforeFuncs {
-		af, exists := afterFuncs[name]
+	for key, bf := range beforeFuncs {
+		af, exists := afterFuncs[key]
 		if !exists {
 			out.RemovedFuncs = append(out.RemovedFuncs, bf)
 			continue
 		}
 		if bf.MinArgs != af.MinArgs || bf.MaxArgs != af.MaxArgs {
 			out.ChangedSigs = append(out.ChangedSigs, model.SigChange{
-				Name:   name,
-				File:   af.File,
-				Before: bf,
-				After:  af,
+				Name:     af.Name,
+				File:     af.File,
+				Language: af.Language,
+				Package:  af.Package,
+				Receiver: af.Receiver,
+				Before:   bf,
+				After:    af,
 			})
 		} else if bf.BodyHash != "" && af.BodyHash != "" && bf.BodyHash != af.BodyHash {
 			out.ModifiedFuncs = append(out.ModifiedFuncs, af)
@@ -167,19 +237,21 @@ func diffFileFacts(before, after model.FileFacts, out *model.BranchDelta) {
 					TypeName: tName,
 					Field:    f,
 					File:     bt.File,
+					Language: bt.Language,
+					Package:  bt.Package,
 				})
 			}
 		}
 	}
 
-	// 3. Added call sites (compare multiset counts of (name, argCount)).
+	// 3. Added call sites (compare multiset counts of (qualifier, receiverType, name, argCount)).
 	beforeCallCounts := make(map[string]int)
 	for _, c := range before.Calls {
-		key := fmt.Sprintf("%s#%d", c.Name, c.ArgCount)
+		key := fmt.Sprintf("%s|%s|%s#%d", c.Qualifier, c.ReceiverType, c.Name, c.ArgCount)
 		beforeCallCounts[key]++
 	}
 	for _, c := range after.Calls {
-		key := fmt.Sprintf("%s#%d", c.Name, c.ArgCount)
+		key := fmt.Sprintf("%s|%s|%s#%d", c.Qualifier, c.ReceiverType, c.Name, c.ArgCount)
 		if beforeCallCounts[key] > 0 {
 			beforeCallCounts[key]--
 			continue
@@ -190,11 +262,13 @@ func diffFileFacts(before, after model.FileFacts, out *model.BranchDelta) {
 	// 4. Added field accesses.
 	beforeFieldCounts := make(map[string]int)
 	for _, fr := range before.FieldReads {
-		beforeFieldCounts[fr.Field]++
+		key := fmt.Sprintf("%s|%s|%s", fr.Receiver, fr.ReceiverType, fr.Field)
+		beforeFieldCounts[key]++
 	}
 	for _, fr := range after.FieldReads {
-		if beforeFieldCounts[fr.Field] > 0 {
-			beforeFieldCounts[fr.Field]--
+		key := fmt.Sprintf("%s|%s|%s", fr.Receiver, fr.ReceiverType, fr.Field)
+		if beforeFieldCounts[key] > 0 {
+			beforeFieldCounts[key]--
 			continue
 		}
 		out.AddedFields = append(out.AddedFields, fr)
@@ -232,7 +306,164 @@ func diffFileFacts(before, after model.FileFacts, out *model.BranchDelta) {
 	}
 }
 
-func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b string) bool) []model.Collision {
+// ============================================================================
+// Scoped Symbol Resolution (eliminates bare-name false positives across packages/types)
+// ============================================================================
+
+func funcMatchesCall(fn model.FuncSig, call model.CallSite) bool {
+	if call.Name != fn.Name {
+		return false
+	}
+	// Never match across different languages (e.g. Go vs Python)
+	if fn.Language != "" && call.Language != "" && fn.Language != call.Language {
+		return false
+	}
+
+	// Method vs free-function receiver scoping:
+	if fn.Receiver != "" {
+		// Provider is a method on `fn.Receiver` (e.g. `User.Save`).
+		// An unqualified call `Save()` cannot invoke a receiver method.
+		if call.Qualifier == "" && call.ReceiverType == "" {
+			return false
+		}
+		// If consumer's receiver type is resolved, it MUST match `fn.Receiver`!
+		// (Eliminates `User.Save` vs `Cache.Save` false positives!)
+		if call.ReceiverType != "" && !strings.EqualFold(call.ReceiverType, fn.Receiver) {
+			return false
+		}
+		// If receiver type isn't statically known, check if receiver variable name contradicts
+		// or check package/import compatibility.
+		return scopeAllowsReference(fn.Language, fn.File, fn.Package, fn.Name, call.File, call.Package, call.ModuleImports, call.ImportedSymbols)
+	}
+
+	// Provider is a top-level/package function (`fn.Receiver == ""`).
+	if fn.Language == "go" {
+		if call.ReceiverType != "" {
+			// Consumer is calling a method on a typed receiver, NOT a package function!
+			return false
+		}
+		if call.Package == fn.Package && filepath.Dir(call.File) == filepath.Dir(fn.File) {
+			// Same package: call must be unqualified (`Charge(...)`), not `other.Charge(...)`.
+			return call.Qualifier == ""
+		}
+		// Different package: must be exported, consumer must import provider's package,
+		// and qualifier must match the provider package name.
+		if !fn.Exported {
+			return false
+		}
+		if call.Qualifier != "" && call.Qualifier != fn.Package {
+			return false
+		}
+		return importsMatchProvider(fn.Language, fn.File, fn.Package, fn.Name, call.ModuleImports, call.ImportedSymbols)
+	}
+
+	// TS/JS & Python free functions:
+	if call.ReceiverType != "" {
+		// Consumer is calling a method on a known class/type, not this free function.
+		return false
+	}
+	if call.Qualifier != "" {
+		// `obj.foo()` only matches top-level `foo` if `obj` matches the provider's module stem (e.g. `billing.chargeCustomer()`).
+		if !strings.EqualFold(call.Qualifier, extract.ModuleStem(fn.File)) {
+			return false
+		}
+	}
+	return scopeAllowsReference(fn.Language, fn.File, fn.Package, fn.Name, call.File, call.Package, call.ModuleImports, call.ImportedSymbols)
+}
+
+var genericFieldNames = map[string]bool{
+	"ID": true, "id": true, "Name": true, "name": true, "Type": true, "type": true,
+	"Key": true, "key": true, "Value": true, "value": true, "Data": true, "data": true,
+	"Status": true, "status": true, "Code": true, "code": true, "State": true, "state": true,
+}
+
+func fieldRemovalMatchesAccess(rf model.FieldRemoval, fa model.FieldAccess) bool {
+	if fa.Field != rf.Field {
+		return false
+	}
+	if rf.Language != "" && fa.Language != "" && rf.Language != fa.Language {
+		return false
+	}
+	// If consumer resolved the receiver type (e.g. `u *User` vs `o *Order`), require exact match!
+	if fa.ReceiverType != "" && !strings.EqualFold(fa.ReceiverType, rf.TypeName) {
+		return false
+	}
+	// If the field name is generic (e.g. `.ID`, `.Name`, `.Status`) and receiver type is unknown,
+	// require either same package/directory OR explicit import of the provider's module/type.
+	if genericFieldNames[rf.Field] && fa.ReceiverType == "" {
+		sameDir := filepath.Dir(rf.File) == filepath.Dir(fa.File)
+		if !sameDir && !importsMatchProvider(rf.Language, rf.File, rf.Package, rf.TypeName, fa.ModuleImports, fa.ImportedSymbols) {
+			return false
+		}
+	}
+	return scopeAllowsReference(rf.Language, rf.File, rf.Package, rf.TypeName, fa.File, fa.Package, fa.ModuleImports, fa.ImportedSymbols)
+}
+
+func scopeAllowsReference(
+	provLang, provFile, provPkg, provSym string,
+	consFile, consPkg string,
+	consModImports, consSymImports []string,
+) bool {
+	if provFile == consFile {
+		return true
+	}
+	if provLang == "go" {
+		if provPkg != "" && consPkg != "" && provPkg == consPkg && filepath.Dir(provFile) == filepath.Dir(consFile) {
+			return true
+		}
+		return importsMatchProvider(provLang, provFile, provPkg, provSym, consModImports, consSymImports)
+	}
+	// For TS/JS & Python: if consumer explicitly imports modules/symbols, verify at least one
+	// points to the provider's module or symbol; if consumer has NO imports at all, allow same-dir.
+	if len(consModImports) > 0 || len(consSymImports) > 0 {
+		return importsMatchProvider(provLang, provFile, provPkg, provSym, consModImports, consSymImports)
+	}
+	return filepath.Dir(provFile) == filepath.Dir(consFile)
+}
+
+func importsMatchProvider(provLang, provFile, provPkg, provSym string, modImports, symImports []string) bool {
+	stem := extract.ModuleStem(provFile)
+	provDir := filepath.ToSlash(filepath.Dir(provFile))
+	for _, sym := range symImports {
+		if sym == provSym || (provPkg != "" && (sym == provPkg || strings.HasSuffix(sym, "/"+provPkg))) {
+			return true
+		}
+	}
+	for _, imp := range modImports {
+		norm := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(imp, ".ts"), ".js"), ".py")
+		if provLang == "go" {
+			if provPkg != "" && (norm == provPkg || strings.HasSuffix(norm, "/"+provPkg)) {
+				return true
+			}
+			if provDir != "." && strings.HasSuffix(norm, "/"+provDir) {
+				return true
+			}
+		} else {
+			// Match `./billing`, `../src/billing`, `pkg.billing`, `billing`
+			lastSlash := norm
+			if idx := strings.LastIndex(norm, "/"); idx >= 0 {
+				lastSlash = norm[idx+1:]
+			}
+			if idx := strings.LastIndex(lastSlash, "."); idx >= 0 {
+				lastSlash = lastSlash[idx+1:]
+			}
+			if strings.EqualFold(lastSlash, stem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ============================================================================
+// N×N Direct + 2-Hop Transitive Collision Detection
+// ============================================================================
+
+func detectAllCollisions(
+	deltas []model.BranchDelta,
+	baseFuncs []model.FuncSig,
+	isCleanMerge func(a, b string) bool,
+) []model.Collision {
 	var collisions []model.Collision
 	seen := make(map[string]bool)
 	nextID := 1
@@ -248,6 +479,16 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 		collisions = append(collisions, c)
 	}
 
+	// Build reverse call index on base branch: calleeName -> []callerFuncSig
+	baseCallersOf := make(map[string][]model.FuncSig)
+	for _, bf := range baseFuncs {
+		for _, callee := range bf.Calls {
+			if callee != bf.Name {
+				baseCallersOf[callee] = append(baseCallersOf[callee], bf)
+			}
+		}
+	}
+
 	// Check every ordered pair (Provider A -> Consumer B)
 	for i := 0; i < len(deltas); i++ {
 		for j := 0; j < len(deltas); j++ {
@@ -258,10 +499,16 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 			cons := deltas[j]
 			clean := isCleanMerge(prov.Branch, cons.Branch)
 
+			provChangedFiles := make(map[string]bool, len(prov.ChangedFiles))
+			for _, f := range prov.ChangedFiles {
+				provChangedFiles[f] = true
+			}
+
 			// 1. SIGNATURE_CLASH: Provider changed fn signature/arity, Consumer added incompatible call.
 			for _, sc := range prov.ChangedSigs {
+				sym := displayFuncSymbol(sc.After)
 				for _, call := range cons.AddedCalls {
-					if call.Name != sc.Name {
+					if !funcMatchesCall(sc.After, call) {
 						continue
 					}
 					if !arityCompatible(call.ArgCount, sc.After.MinArgs, sc.After.MaxArgs) {
@@ -270,13 +517,13 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 							Kind:           model.KindSignatureClash,
 							ProviderBranch: prov.Branch,
 							ConsumerBranch: cons.Branch,
-							Symbol:         sc.Name,
+							Symbol:         sym,
 							ProviderFile:   sc.File,
 							ConsumerFile:   call.File,
 							ConsumerLine:   call.Line,
 							Summary: fmt.Sprintf(
 								"%s changed %s(%d..%s args), but %s calls %s with %d arg(s)",
-								prov.Branch, sc.Name, sc.After.MinArgs, formatMaxArgs(sc.After.MaxArgs),
+								prov.Branch, sym, sc.After.MinArgs, formatMaxArgs(sc.After.MaxArgs),
 								cons.Branch, call.Name, call.ArgCount,
 							),
 							Detail: fmt.Sprintf(
@@ -291,12 +538,49 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 						})
 					}
 				}
+
+				// 1b. 2-Hop TRANSITIVE_CLASH: unchanged mid() in base calls broken fn, Consumer adds call to mid().
+				for _, mid := range baseCallersOf[sc.Name] {
+					if mid.Language != sc.Language || provChangedFiles[mid.File] {
+						continue
+					}
+					for _, call := range cons.AddedCalls {
+						if !funcMatchesCall(mid, call) {
+							continue
+						}
+						chainSym := fmt.Sprintf("%s -> %s", displayFuncSymbol(mid), sym)
+						addCollision(model.Collision{
+							Severity:       model.SeverityHigh,
+							Kind:           model.KindTransitiveClash,
+							ProviderBranch: prov.Branch,
+							ConsumerBranch: cons.Branch,
+							Symbol:         chainSym,
+							ProviderFile:   sc.File,
+							ConsumerFile:   call.File,
+							ConsumerLine:   call.Line,
+							Summary: fmt.Sprintf(
+								"2-hop clash: %s calls `%s`, which calls `%s` whose signature changed in %s",
+								cons.Branch, displayFuncSymbol(mid), sym, prov.Branch,
+							),
+							Detail: fmt.Sprintf(
+								"`%s` (%s) on base calls `%s` without being updated by `%s`, while `%s` adds a new caller at %s:%d.",
+								displayFuncSymbol(mid), mid.File, sym, prov.Branch, cons.Branch, call.File, call.Line,
+							),
+							Recommendation: fmt.Sprintf(
+								"Update `%s` (%s) in `%s`, then rebase `%s` and re-test.",
+								displayFuncSymbol(mid), mid.File, prov.Branch, cons.Branch,
+							),
+							GitCleanMerge: clean,
+						})
+					}
+				}
 			}
 
 			// 2. REMOVED_SYMBOL: Provider removed function, Consumer added call or import of it.
 			for _, rf := range prov.RemovedFuncs {
+				sym := displayFuncSymbol(rf)
 				for _, call := range cons.AddedCalls {
-					if call.Name != rf.Name {
+					if !funcMatchesCall(rf, call) {
 						continue
 					}
 					addCollision(model.Collision{
@@ -304,13 +588,13 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 						Kind:           model.KindRemovedSymbol,
 						ProviderBranch: prov.Branch,
 						ConsumerBranch: cons.Branch,
-						Symbol:         rf.Name,
+						Symbol:         sym,
 						ProviderFile:   rf.File,
 						ConsumerFile:   call.File,
 						ConsumerLine:   call.Line,
 						Summary: fmt.Sprintf(
 							"%s removed `%s`, but %s adds a new call to it in %s:%d",
-							prov.Branch, rf.Name, cons.Branch, call.File, call.Line,
+							prov.Branch, sym, cons.Branch, call.File, call.Line,
 						),
 						Detail: fmt.Sprintf(
 							"`%s` was deleted from %s in `%s`, while `%s` introduces a new dependency at %s:%d.",
@@ -318,13 +602,13 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 						),
 						Recommendation: fmt.Sprintf(
 							"Merge `%s` first, then rebase `%s` and migrate %s:%d off removed `%s`.",
-							prov.Branch, cons.Branch, call.File, call.Line, rf.Name,
+							prov.Branch, cons.Branch, call.File, call.Line, sym,
 						),
 						GitCleanMerge: clean,
 					})
 				}
 				for _, imp := range cons.AddedImports {
-					if imp != rf.Name {
+					if imp != rf.Name || rf.Receiver != "" {
 						continue
 					}
 					addCollision(model.Collision{
@@ -332,16 +616,16 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 						Kind:           model.KindRemovedSymbol,
 						ProviderBranch: prov.Branch,
 						ConsumerBranch: cons.Branch,
-						Symbol:         rf.Name,
+						Symbol:         sym,
 						ProviderFile:   rf.File,
 						ConsumerFile:   "(import)",
 						Summary: fmt.Sprintf(
 							"%s removed `%s`, but %s newly imports it",
-							prov.Branch, rf.Name, cons.Branch,
+							prov.Branch, sym, cons.Branch,
 						),
 						Detail: fmt.Sprintf(
 							"Symbol `%s` removed from %s will break new import in `%s`.",
-							rf.Name, rf.File, cons.Branch,
+							sym, rf.File, cons.Branch,
 						),
 						Recommendation: fmt.Sprintf(
 							"Merge `%s` first, then update imports in `%s`.",
@@ -350,12 +634,48 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 						GitCleanMerge: clean,
 					})
 				}
+
+				// 2b. 2-Hop TRANSITIVE_CLASH via removed function
+				for _, mid := range baseCallersOf[rf.Name] {
+					if mid.Language != rf.Language || provChangedFiles[mid.File] {
+						continue
+					}
+					for _, call := range cons.AddedCalls {
+						if !funcMatchesCall(mid, call) {
+							continue
+						}
+						chainSym := fmt.Sprintf("%s -> %s", displayFuncSymbol(mid), sym)
+						addCollision(model.Collision{
+							Severity:       model.SeverityHigh,
+							Kind:           model.KindTransitiveClash,
+							ProviderBranch: prov.Branch,
+							ConsumerBranch: cons.Branch,
+							Symbol:         chainSym,
+							ProviderFile:   rf.File,
+							ConsumerFile:   call.File,
+							ConsumerLine:   call.Line,
+							Summary: fmt.Sprintf(
+								"2-hop clash: %s calls `%s`, which depends on `%s` removed by %s",
+								cons.Branch, displayFuncSymbol(mid), sym, prov.Branch,
+							),
+							Detail: fmt.Sprintf(
+								"`%s` (%s) on base calls removed `%s`, while `%s` adds a new caller at %s:%d.",
+								displayFuncSymbol(mid), mid.File, sym, cons.Branch, call.File, call.Line,
+							),
+							Recommendation: fmt.Sprintf(
+								"Update `%s` (%s) before merging `%s` and `%s`.",
+								displayFuncSymbol(mid), mid.File, prov.Branch, cons.Branch,
+							),
+							GitCleanMerge: clean,
+						})
+					}
+				}
 			}
 
 			// 3. CONTRACT_DRIFT: Provider removed struct/interface/class field, Consumer newly reads `.Field`.
 			for _, rf := range prov.RemovedFields {
 				for _, fa := range cons.AddedFields {
-					if fa.Field != rf.Field {
+					if !fieldRemovalMatchesAccess(rf, fa) {
 						continue
 					}
 					addCollision(model.Collision{
@@ -418,8 +738,9 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 
 			// 5. BEHAVIORAL_HOTZONE: Provider changed function implementation body, Consumer added new callers.
 			for _, mf := range prov.ModifiedFuncs {
+				sym := displayFuncSymbol(mf)
 				for _, call := range cons.AddedCalls {
-					if call.Name != mf.Name {
+					if !funcMatchesCall(mf, call) {
 						continue
 					}
 					addCollision(model.Collision{
@@ -427,17 +748,17 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 						Kind:           model.KindBehavioralHotzone,
 						ProviderBranch: prov.Branch,
 						ConsumerBranch: cons.Branch,
-						Symbol:         mf.Name,
+						Symbol:         sym,
 						ProviderFile:   mf.File,
 						ConsumerFile:   call.File,
 						ConsumerLine:   call.Line,
 						Summary: fmt.Sprintf(
 							"%s rewrote `%s` implementation while %s adds new caller at %s:%d",
-							prov.Branch, mf.Name, cons.Branch, call.File, call.Line,
+							prov.Branch, sym, cons.Branch, call.File, call.Line,
 						),
 						Detail: fmt.Sprintf(
 							"Signature of `%s` stayed compatible, but its body changed in `%s` (%s) while `%s` added a new call site at %s:%d.",
-							mf.Name, prov.Branch, mf.File, cons.Branch, call.File, call.Line,
+							sym, prov.Branch, mf.File, cons.Branch, call.File, call.Line,
 						),
 						Recommendation: fmt.Sprintf(
 							"Re-run integration tests after merging `%s` and `%s` to verify behavioral assumptions.",
@@ -445,6 +766,42 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 						),
 						GitCleanMerge: clean,
 					})
+				}
+
+				// 5b. 2-Hop behavioral transitive hotzone
+				for _, mid := range baseCallersOf[mf.Name] {
+					if mid.Language != mf.Language || provChangedFiles[mid.File] {
+						continue
+					}
+					for _, call := range cons.AddedCalls {
+						if !funcMatchesCall(mid, call) {
+							continue
+						}
+						chainSym := fmt.Sprintf("%s -> %s", displayFuncSymbol(mid), sym)
+						addCollision(model.Collision{
+							Severity:       model.SeverityMedium,
+							Kind:           model.KindTransitiveClash,
+							ProviderBranch: prov.Branch,
+							ConsumerBranch: cons.Branch,
+							Symbol:         chainSym,
+							ProviderFile:   mf.File,
+							ConsumerFile:   call.File,
+							ConsumerLine:   call.Line,
+							Summary: fmt.Sprintf(
+								"2-hop behavioral hotzone: %s calls `%s` -> `%s` rewritten by %s",
+								cons.Branch, displayFuncSymbol(mid), sym, prov.Branch,
+							),
+							Detail: fmt.Sprintf(
+								"`%s` (%s) invokes `%s`, whose body changed in `%s`, while `%s` adds a caller at %s:%d.",
+								displayFuncSymbol(mid), mid.File, sym, prov.Branch, cons.Branch, call.File, call.Line,
+							),
+							Recommendation: fmt.Sprintf(
+								"Run end-to-end tests covering `%s` after merging `%s` and `%s`.",
+								displayFuncSymbol(mid), prov.Branch, cons.Branch,
+							),
+							GitCleanMerge: clean,
+						})
+					}
 				}
 			}
 		}
@@ -500,7 +857,6 @@ func detectAllCollisions(deltas []model.BranchDelta, isCleanMerge func(a, b stri
 		}
 		return collisions[i].ConsumerBranch < collisions[j].ConsumerBranch
 	})
-	// Re-number sequentially after sorting
 	for idx := range collisions {
 		collisions[idx].ID = fmt.Sprintf("CLASH-%03d", idx+1)
 	}

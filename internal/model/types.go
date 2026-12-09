@@ -20,6 +20,7 @@ const (
 	KindContractDrift     CollisionKind = "CONTRACT_DRIFT"
 	KindEnvVarRemoved     CollisionKind = "ENV_VAR_REMOVED"
 	KindBehavioralHotzone CollisionKind = "BEHAVIORAL_HOTZONE"
+	KindTransitiveClash   CollisionKind = "TRANSITIVE_CLASH"
 	KindTextConflict      CollisionKind = "TEXT_CONFLICT"
 )
 
@@ -28,35 +29,53 @@ type FuncSig struct {
 	Name        string   `json:"name"`
 	File        string   `json:"file"`
 	Line        int      `json:"line"`
+	Language    string   `json:"language,omitempty"`
+	Package     string   `json:"package,omitempty"`
+	Receiver    string   `json:"receiver,omitempty"`
 	MinArgs     int      `json:"min_args"`
 	MaxArgs     int      `json:"max_args"` // -1 means variadic
 	Params      []string `json:"params"`
 	Exported    bool     `json:"exported"`
 	BodyHash    string   `json:"body_hash"`
 	SignatureRe string   `json:"signature"`
+	Calls       []string `json:"calls,omitempty"`
 }
 
 // TypeDef describes a struct, interface, class, or dataclass and its fields.
 type TypeDef struct {
-	Name   string   `json:"name"`
-	File   string   `json:"file"`
-	Line   int      `json:"line"`
-	Fields []string `json:"fields"`
+	Name     string   `json:"name"`
+	File     string   `json:"file"`
+	Line     int      `json:"line"`
+	Language string   `json:"language,omitempty"`
+	Package  string   `json:"package,omitempty"`
+	Fields   []string `json:"fields"`
 }
 
-// CallSite records a function/method invocation with its observed argument count.
+// CallSite records a function/method invocation with its observed argument count and scoping context.
 type CallSite struct {
-	Name     string `json:"name"`
-	File     string `json:"file"`
-	Line     int    `json:"line"`
-	ArgCount int    `json:"arg_count"`
+	Name            string   `json:"name"`
+	File            string   `json:"file"`
+	Line            int      `json:"line"`
+	Language        string   `json:"language,omitempty"`
+	Package         string   `json:"package,omitempty"`
+	Qualifier       string   `json:"qualifier,omitempty"`
+	ReceiverType    string   `json:"receiver_type,omitempty"`
+	ModuleImports   []string `json:"module_imports,omitempty"`
+	ImportedSymbols []string `json:"imported_symbols,omitempty"`
+	ArgCount        int      `json:"arg_count"`
 }
 
-// FieldAccess records a property/field read or write (e.g. `user.legacyTier`).
+// FieldAccess records a property/field read or write (e.g. `user.legacyTier`) with receiver/scope info.
 type FieldAccess struct {
-	Field string `json:"field"`
-	File  string `json:"file"`
-	Line  int    `json:"line"`
+	Field           string   `json:"field"`
+	File            string   `json:"file"`
+	Line            int      `json:"line"`
+	Language        string   `json:"language,omitempty"`
+	Package         string   `json:"package,omitempty"`
+	Receiver        string   `json:"receiver,omitempty"`
+	ReceiverType    string   `json:"receiver_type,omitempty"`
+	ModuleImports   []string `json:"module_imports,omitempty"`
+	ImportedSymbols []string `json:"imported_symbols,omitempty"`
 }
 
 // EnvRef records an environment variable reference (e.g. `os.Getenv("STRIPE_KEY")`).
@@ -68,22 +87,27 @@ type EnvRef struct {
 
 // FileFacts holds all semantic facts extracted from a single file snapshot.
 type FileFacts struct {
-	Path       string        `json:"path"`
-	Language   string        `json:"language"`
-	Functions  []FuncSig     `json:"functions"`
-	Types      []TypeDef     `json:"types"`
-	Calls      []CallSite    `json:"calls"`
-	FieldReads []FieldAccess `json:"field_reads"`
-	EnvVars    []EnvRef      `json:"env_vars"`
-	Imports    []string      `json:"imports"`
+	Path          string        `json:"path"`
+	Language      string        `json:"language"`
+	Package       string        `json:"package,omitempty"`
+	Functions     []FuncSig     `json:"functions"`
+	Types         []TypeDef     `json:"types"`
+	Calls         []CallSite    `json:"calls"`
+	FieldReads    []FieldAccess `json:"field_reads"`
+	EnvVars       []EnvRef      `json:"env_vars"`
+	Imports       []string      `json:"imports"`
+	ModuleImports []string      `json:"module_imports,omitempty"`
 }
 
 // SigChange captures a breaking or notable function signature change within one branch.
 type SigChange struct {
-	Name   string  `json:"name"`
-	File   string  `json:"file"`
-	Before FuncSig `json:"before"`
-	After  FuncSig `json:"after"`
+	Name     string  `json:"name"`
+	File     string  `json:"file"`
+	Language string  `json:"language,omitempty"`
+	Package  string  `json:"package,omitempty"`
+	Receiver string  `json:"receiver,omitempty"`
+	Before   FuncSig `json:"before"`
+	After    FuncSig `json:"after"`
 }
 
 // FieldRemoval captures a field removed from a type/interface/struct in one branch.
@@ -91,6 +115,8 @@ type FieldRemoval struct {
 	TypeName string `json:"type_name"`
 	Field    string `json:"field"`
 	File     string `json:"file"`
+	Language string `json:"language,omitempty"`
+	Package  string `json:"package,omitempty"`
 }
 
 // BranchDelta summarizes all semantic changes introduced by a branch relative to its merge-base.
