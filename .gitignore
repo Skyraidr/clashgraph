@@ -1,0 +1,5 @@
+/bin/
+/clashgraph
+*.html
+*.json
+.DS_Store
